@@ -72,8 +72,10 @@ const encoder = new TextEncoder();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const records = [];
 const MAX_FRAME_BYTES = 1024 * 1024, MAX_RECORDS = 500, MAX_TOTAL_BYTES = 128 * 1024 * 1024;
-let port = null, reader = null, readTask = null, closingTask = null;
-let closing = false, busy = false, ready = false, previewing = false, previewTask = null;
+const PHOTO_RESPONSE_TIMEOUT = 15000, PHOTO_IDLE_TIMEOUT = 5000;
+let port = null, reader = null, writer = null, readTask = null, closingTask = null;
+let closing = false, reconnecting = false, busy = false, ready = false;
+let previewing = false, previewTask = null, handshake = null;
 let board = "", sensor = "", pending = null, stopRequested = false, batching = false;
 let previewUrl = "", sequence = 0, revision = 0, savedRevision = 0;
 
@@ -112,7 +114,7 @@ function jpegDimensions(bytes) {
 class ImageProtocol {
   constructor(onLine, onImage) { this.onLine = onLine; this.onImage = onImage; this.reset(); }
   reset() { this.line = ""; this.frame = null; }
-  feed(bytes) {
+  feed(bytes, expectPhoto = true) {
     let p = 0;
     while (p < bytes.length) {
       if (this.frame) {
@@ -120,7 +122,7 @@ class ImageProtocol {
         f.bytes.set(bytes.subarray(p,p+n),f.used); f.used += n; p += n;
         if (f.used === f.bytes.length) {
           this.frame = null;
-          if (crc32(f.bytes) !== f.crc) throw new Error("사진 전송 오류입니다. USB 연결을 확인하고 다시 연결하세요.");
+          if (crc32(f.bytes) !== f.crc) throw new Error("JPEG 데이터의 전송 검사에 실패했습니다.");
           const dim = jpegDimensions(f.bytes);
           if (dim.width !== f.width || dim.height !== f.height) throw new Error("JPG와 전송 헤더의 해상도가 다릅니다.");
           this.onImage({bytes:f.bytes,width:f.width,height:f.height});
@@ -129,16 +131,15 @@ class ImageProtocol {
         const byte = bytes[p++];
         if (byte === 10) {
           const line = this.line.trim(); this.line = "";
-          const match = /^JPG (\d+) ([0-9a-fA-F]{8}) (\d+) (\d+)$/.exec(line);
-          if (match) {
+          if (line.startsWith("JPG ")) {
+            if (!expectPhoto) continue;
+            const match = /^JPG (\d+) ([0-9a-fA-F]{8}) (\d+) (\d+)$/.exec(line);
+            if (!match) throw new Error("사진 전송 헤더가 손상되었습니다.");
             const size = Number(match[1]), width = Number(match[3]), height = Number(match[4]);
             if (!Number.isSafeInteger(size) || size < 16 || size > MAX_FRAME_BYTES ||
                 !((width===320&&height===240)||(width===640&&height===480))) throw new Error("잘못된 사진 크기입니다. 제공된 코드를 다시 업로드하세요.");
             this.frame = {bytes:new Uint8Array(size),used:0,crc:parseInt(match[2],16)>>>0,width,height};
-          } else if (line) {
-            if (line.startsWith("JPG ")) throw new Error("사진 전송 헤더가 손상되었습니다.");
-            this.onLine(line);
-          }
+          } else if (line) this.onLine(line);
         } else if (byte !== 13) {
           this.line += String.fromCharCode(byte);
           if (this.line.length > 512) this.line = "";
@@ -151,9 +152,11 @@ class ImageProtocol {
 function status(message,error=false) { $("status").textContent=message; $("status").classList.toggle("error",error); }
 function controls() {
   const supported = "serial" in navigator && window.isSecureContext;
-  $("connect").disabled=busy||!!port||closing||!supported;
-  $("disconnect").disabled=busy||!port||closing;
-  for(const id of ["capture","batch","preview"]) $(id).disabled=busy||!ready||closing;
+  const unavailable=busy||closing||reconnecting;
+  $("connect").disabled=unavailable||!!port||!supported;
+  $("disconnect").disabled=unavailable||!port;
+  for(const id of ["capture","batch"]) $(id).disabled=unavailable||!ready;
+  $("preview").disabled=busy||(!previewing&&(unavailable||!ready||!!previewTask));
   $("zip").disabled=busy||records.length===0;
   $("stop").hidden=!batching;
   $("stop").disabled=stopRequested;
@@ -164,6 +167,25 @@ function controls() {
 function failPending(error) {
   if(pending){const job=pending;pending=null;clearTimeout(job.timer);job.reject(error);}
 }
+class SerialTransferError extends Error {}
+
+const photoStarted=()=>!!protocol.frame||protocol.line.startsWith("JPG ");
+function interruptedPhoto() {
+  const frame=protocol.frame;
+  return frame
+    ? `JPEG 수신 중단. ${frame.used.toLocaleString()} / ${frame.bytes.length.toLocaleString()}바이트를 받았습니다.`
+    : "JPEG 수신 중단. 사진 헤더를 끝까지 받지 못했습니다.";
+}
+function armPhotoTimeout(){
+  const job=pending;
+  clearTimeout(job.timer);
+  job.timer=setTimeout(()=>{
+    if(pending!==job)return;
+    const message=photoStarted()?interruptedPhoto():"사진 응답 없음. 보드가 촬영 요청에 응답하지 않았습니다.";
+    failPending(new SerialTransferError(message));
+  },photoStarted()?PHOTO_IDLE_TIMEOUT:PHOTO_RESPONSE_TIMEOUT);
+}
+
 const deviceErrors={
   psram:"PSRAM을 사용할 수 없습니다. Arduino에서 OPI PSRAM을 선택하고 다시 업로드하세요.",
   camera_init:"카메라 초기화 실패: 보드 선택, 카메라 장착, PSRAM 설정을 확인하세요.",
@@ -171,85 +193,151 @@ const deviceErrors={
   camera_frame:"카메라에서 사진을 받지 못했습니다. 카메라 케이블과 전원을 확인하세요.",
   camera_format:"사진 형식·크기가 맞지 않습니다. 보드를 리셋하고 다시 연결하세요.",
   camera_setting:"카메라 설정을 적용하지 못했습니다. 보드를 리셋하고 다시 연결하세요.",
-  serial_write:"USB 전송이 중단되었습니다. 다시 연결하세요.",
+  serial_write:"JPEG 수신 중단. 보드가 USB 전송을 끝내지 못했습니다.",
   command:"수집기와 보드 코드가 맞지 않습니다. 함께 제공된 이미지 수집 코드를 업로드하세요."
 };
-let handshakeError=null;
 const protocol=new ImageProtocol(line=>{
   const hello=/^READY_IMAGE1 (XIAO_SENSE|WROOM_CAM) ([A-Z0-9_]+) 640 480$/.exec(line);
   if(hello){
-    if(pending)throw new Error("촬영 중 보드가 재시작되었습니다. 다시 연결하세요.");
-    board=hello[1];sensor=hello[2];ready=true;
-    $("device").textContent=`${board==="XIAO_SENSE"?"XIAO ESP32S3 Sense":"WROOM CAM"} · ${sensor} · USB 연결됨`;
-    $("view-mode").textContent="촬영 준비";
-    $("empty-view").querySelector("strong").textContent="카메라가 연결되었습니다";
+    handshake?.resolve(hello);
+    if(pending&&(hello[1]!==board||hello[2]!==sensor))throw new Error("촬영 중 보드 정보가 바뀌었습니다.");
   } else if(line.startsWith("ERROR ")) {
     const code=line.split(/\s+/)[1];
-    const error=new Error(deviceErrors[code]||"보드에서 오류가 발생했습니다. 리셋하고 다시 연결하세요.");
-    handshakeError=error;failPending(error);
+    const message=deviceErrors[code]||"보드에서 오류가 발생했습니다. 리셋하고 다시 연결하세요.";
+    if(pending)failPending(code==="serial_write"?new SerialTransferError(message):new Error(message));
+    else if(handshake&&["psram","camera_init","camera_sensor"].includes(code))handshake.reject(new Error(message));
   }
 },frame=>{
-  if(!pending)throw new Error("요청하지 않은 사진이 수신되었습니다. 다시 연결하세요.");
+  if(!pending)return;
   if(frame.width!==pending.width||frame.height!==pending.height)throw new Error("요청한 해상도와 수신 사진이 다릅니다.");
   const job=pending;pending=null;clearTimeout(job.timer);job.resolve(frame);
 });
 
 async function sendCommand(command){
-  if(!port?.writable)throw new Error("보드가 연결되지 않았습니다.");
-  const writer=port.writable.getWriter();
-  try{await writer.write(encoder.encode(command+"\n"));}finally{writer.releaseLock();}
+  await writer.write(encoder.encode(command+"\n"));
 }
 async function readSerial(activeReader){
+  let error;
   try{
-    while(!closing){const {value,done}=await activeReader.read();if(done)break;if(value)protocol.feed(value);}
-    if(!closing)throw new Error("USB 연결이 끊어졌습니다. 사진은 이 창에 남아 있습니다. 다시 연결하세요.");
-  }catch(error){
-    if(!closing){ready=false;previewing=false;stopRequested=true;failPending(error);status(error.message,true);setTimeout(()=>disconnect(false),0);}
+    while(!closing){
+      const {value,done}=await activeReader.read();
+      if(done)break;
+      if(!value?.length)continue;
+      try{protocol.feed(value,!!pending);}
+      catch(failure){error=new SerialTransferError(failure.message);break;}
+      if(pending&&photoStarted())armPhotoTimeout();
+    }
+  }catch(_){
+    // The stream can fail while the device still appears in the port list.
   }finally{activeReader.releaseLock();}
+  if(closing)return;
+  error??=new SerialTransferError(
+    pending&&photoStarted()?interruptedPhoto():"USB 수신이 끊겼습니다."
+  );
+  if(pending)failPending(error);
+  else if(handshake)handshake.reject(error);
+  else {
+    status(`${error.message} 이 창의 사진은 목록에 남아 있습니다. 보드를 다시 연결하세요.`,true);
+    void disconnect(false);
+  }
 }
-async function disconnect(showMessage=true){
+async function closeSerial(){
   if(closingTask)return closingTask;
-  closing=true;ready=false;previewing=false;stopRequested=true;
+  closing=true;ready=false;controls();
   failPending(new Error("보드 연결이 해제되었습니다."));
   closingTask=(async()=>{
     try{if(reader)await reader.cancel();}catch(_){}
     if(readTask)await readTask;
+    writer?.releaseLock();
     try{if(port)await port.close();}catch(_){}
-    port=null;reader=null;readTask=null;protocol.reset();
-    $("device").textContent="연결되지 않았습니다. 저장한 사진은 목록에 남아 있습니다.";
-    $("view-mode").textContent=previewUrl?"마지막 사진":"연결 대기";
-    if(showMessage)status("연결을 해제했습니다. 필요한 사진은 ZIP으로 저장하세요.");
+    port=null;reader=null;writer=null;readTask=null;protocol.reset();
   })();
   try{await closingTask;}finally{closing=false;closingTask=null;controls();}
 }
+async function disconnect(showMessage=true){
+  previewing=false;stopRequested=true;
+  await closeSerial();
+  $("device").textContent="연결되지 않았습니다. 받은 사진은 목록에 남아 있습니다.";
+  $("view-mode").textContent=previewUrl?"마지막 사진":"연결 대기";
+  if(showMessage)status("연결을 해제했습니다. 필요한 사진은 ZIP으로 저장하세요.");
+}
+
+async function openSerial(selected){
+  await selected.open({baudRate:460800,bufferSize:65536});
+  port=selected;protocol.reset();
+  try{await selected.setSignals({dataTerminalReady:true,requestToSend:false});}catch(_){}
+  writer=selected.writable.getWriter();
+  reader=selected.readable.getReader();
+
+  const response=new Promise((resolve,reject)=>{handshake={resolve,reject};});
+  const waiting=handshake;
+  const deadline=setTimeout(()=>waiting.reject(new Error(
+    "보드 응답이 없습니다. 이미지 수집 코드와 USB CDC 설정을 확인하고, 리셋 후 다시 연결하세요."
+  )),6800);
+  readTask=readSerial(reader);
+  // The handshake deadline runs independently of serial writes.
+  async function pingUntilReady(){
+    await sleep(1200);
+    while(handshake===waiting){
+      await sendCommand("PING");
+      await sleep(400);
+    }
+  }
+  void pingUntilReady().catch(waiting.reject);
+  try{
+    const [,profile,model]=await response;
+    board=profile;sensor=model;ready=true;
+    $("device").textContent=`${board==="XIAO_SENSE"?"XIAO ESP32S3 Sense":"WROOM CAM"} · ${sensor} · USB 연결됨`;
+    $("view-mode").textContent=previewing?"미리보기":"촬영 준비";
+    $("empty-view").querySelector("strong").textContent="카메라가 연결되었습니다";
+  }finally{
+    clearTimeout(deadline);
+    handshake=null;
+  }
+}
 async function connect(){
-  busy=true;handshakeError=null;controls();
+  busy=true;stopRequested=false;controls();
   try{
     const selected=await navigator.serial.requestPort();
-    await selected.open({baudRate:460800,bufferSize:65536});
-    port=selected;protocol.reset();ready=false;stopRequested=false;
-    try{await port.setSignals({dataTerminalReady:true,requestToSend:false});}catch(_){}
-    reader=port.readable.getReader();readTask=readSerial(reader);
     status("카메라를 준비하고 있습니다…");
-    await sleep(1200);
-    for(let n=0;n<14&&!ready&&!handshakeError;++n){await sendCommand("PING");await sleep(400);}
-    if(handshakeError)throw handshakeError;
-    if(!ready)throw new Error("보드 응답이 없습니다. 이미지 수집 코드와 USB CDC 설정을 확인하고, 리셋 후 다시 연결하세요.");
+    await openSerial(selected);
     status("연결되었습니다. 미리보기로 구도를 확인하고 촬영하세요.");
   }catch(error){
     await disconnect(false);
     status(error.name==="NotFoundError"?"포트 선택이 취소되었습니다.":error.message,true);
   }finally{busy=false;controls();}
 }
-async function requestImage(settings){
-  if(pending)throw new Error("이전 사진을 아직 받고 있습니다.");
-  const received=new Promise((resolve,reject)=>{
-    pending={...settings,resolve,reject,timer:setTimeout(()=>failPending(new Error("사진 수신 시간이 초과되었습니다. 보드를 다시 연결하세요.")),30000)};
+function receiveImage(settings){
+  return new Promise((resolve,reject)=>{
+    if(pending){reject(new Error("이전 사진을 아직 받고 있습니다."));return;}
+    const job={...settings,resolve,reject};
+    pending=job;armPhotoTimeout();
+    void sendCommand(`CAP ${settings.width} ${settings.height} ${settings.mirror} ${settings.flip}`).catch(()=>{
+      if(pending===job)failPending(new SerialTransferError("USB로 촬영 요청을 보내지 못했습니다."));
+    });
   });
-  try{
-    const [,frame]=await Promise.all([sendCommand(`CAP ${settings.width} ${settings.height} ${settings.mirror} ${settings.flip}`),received]);
-    return frame;
-  }catch(error){failPending(error);throw error;}
+}
+async function requestImage(settings){
+  const selected=port, originalBoard=board, originalSensor=sensor;
+  try{return await receiveImage(settings);}
+  catch(error){
+    if(!(error instanceof SerialTransferError)||!selected||closing)throw error;
+    reconnecting=true;controls();
+    status(`${error.message} 같은 USB 포트에서 한 번 다시 시도합니다…`);
+    $("device").textContent="USB 연결을 복구하고 있습니다…";
+    try{
+      // Discard the incomplete response before synchronizing with PING on the same port.
+      await closeSerial();
+      try{await openSerial(selected);}
+      catch(_){throw new Error(`${error.message} USB 연결을 복구하지 못했습니다. 보드를 다시 연결하세요.`);}
+      if(board!==originalBoard||sensor!==originalSensor)throw new Error("연결된 카메라 정보가 바뀌었습니다. 보드를 다시 연결하세요.");
+      let frame;
+      try{frame=await receiveImage(settings);}
+      catch(retryError){throw new Error(`자동 재시도 실패. ${retryError.message} 보드를 다시 연결하세요.`);}
+      status("USB 연결을 복구했습니다. 촬영을 계속합니다.");
+      return frame;
+    }finally{reconnecting=false;controls();}
+  }
 }
 function cameraSettings(preview=false){
   const width=preview?320:Number($("resolution").value);
@@ -273,15 +361,15 @@ async function displayFrame(frame){
   }catch(error){URL.revokeObjectURL(url);throw new Error("JPG를 표시할 수 없습니다. 사진을 다시 촬영하세요.");}
 }
 function startPreview(){
-  if(!ready||busy||previewing||previewTask)return;
+  if(!ready||busy||closing||reconnecting||previewing||previewTask)return;
   previewing=true;controls();$("view-mode").textContent="미리보기";
   previewTask=(async()=>{
     try{while(previewing&&ready){const frame=await requestImage(cameraSettings(true));await displayFrame(frame);await sleep(180);}}
     catch(error){if(!closing){status(error.message,true);await disconnect(false);}}
-    finally{previewing=false;previewTask=null;$("view-mode").textContent=previewUrl?"마지막 사진":"촬영 준비";controls();}
+    finally{previewing=false;previewTask=null;$("view-mode").textContent=previewUrl?"마지막 사진":ready?"촬영 준비":"연결 대기";controls();}
   })();
 }
-async function stopPreview(){previewing=false;if(previewTask)await previewTask;controls();}
+async function stopPreview(){previewing=false;controls();if(previewTask)await previewTask;}
 function stamp(date=new Date()){
   const p=(n,len=2)=>String(n).padStart(len,"0");
   return `${date.getFullYear()}${p(date.getMonth()+1)}${p(date.getDate())}_${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}_${p(date.getMilliseconds(),3)}`;
@@ -308,7 +396,7 @@ async function takePictures(batch=false){
   let completed=0,succeeded=false;
   try{
     await stopPreview();
-    if(!ready)throw new Error("보드 연결이 해제되었습니다. 다시 연결하세요.");
+    if(!ready)return;
     $("progress").hidden=!batch;$("progress").max=count;$("progress").value=0;
     $("progress-label").textContent="";
     for(let n=0;n<count&&!stopRequested;++n){
