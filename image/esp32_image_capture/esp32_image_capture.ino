@@ -8,6 +8,7 @@
  */
 #include <Arduino.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 #include <esp_arduino_version.h>
 #include <esp_log.h>
 
@@ -56,6 +57,7 @@ static const char *sensorName() {
     case OV2640_PID: return "OV2640";
     case OV3660_PID: return "OV3660";
     case OV5640_PID: return "OV5640";
+    case GC2145_PID: return "GC2145";
     default: return "OTHER";
   }
 }
@@ -92,8 +94,8 @@ static bool startCamera() {
 #endif
   c.xclk_freq_hz = CAMERA_XCLK_HZ;
   c.frame_size = FRAMESIZE_VGA;
-  c.pixel_format = PIXFORMAT_JPEG;
-  c.jpeg_quality = 12;
+  // GC2145 does not output JPEG. Capture RGB565 and encode each still in software.
+  c.pixel_format = PIXFORMAT_RGB565;
   c.fb_count = 1;
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -148,17 +150,25 @@ static void takePhoto(unsigned width, unsigned height, unsigned mirror, unsigned
   }
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) { Serial.println("ERROR camera_frame"); return; }
-  if (fb->format != PIXFORMAT_JPEG || fb->len < 4 || fb->len > MAX_JPEG_BYTES ||
-      fb->buf[0] != 0xFF || fb->buf[1] != 0xD8 ||
-      fb->width != width || fb->height != height) {
+  if (fb->format != PIXFORMAT_RGB565 || fb->width != width || fb->height != height) {
     esp_camera_fb_return(fb);
     Serial.println("ERROR camera_format");
     return;
   }
-  const uint32_t check = crc32(fb->buf, fb->len);
-  Serial.printf("JPG %lu %08lX %u %u\n", (unsigned long)fb->len,
+  uint8_t *jpg = nullptr;
+  size_t jpgLen = 0;
+  if (!frame2jpg(fb, 80, &jpg, &jpgLen) || !jpg || jpgLen < 4 ||
+      jpgLen > MAX_JPEG_BYTES || jpg[0] != 0xFF || jpg[1] != 0xD8) {
+    if (jpg) free(jpg);
+    esp_camera_fb_return(fb);
+    Serial.println("ERROR jpeg_encode");
+    return;
+  }
+  const uint32_t check = crc32(jpg, jpgLen);
+  Serial.printf("JPG %lu %08lX %u %u\n", (unsigned long)jpgLen,
                 (unsigned long)check, (unsigned)fb->width, (unsigned)fb->height);
-  const bool sent = sendBytes(fb->buf, fb->len);
+  const bool sent = sendBytes(jpg, jpgLen);
+  free(jpg);
   esp_camera_fb_return(fb);
   Serial.println();
   if (!sent) Serial.println("ERROR serial_write");

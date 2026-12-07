@@ -24,6 +24,9 @@ CameraWebServer나 다른 실습 코드가 올라가 있다면 이 이미지 코
 | PSRAM | OPI PSRAM | OPI PSRAM |
 | 카메라 | Sense 확장 보드 | Freenove / ESP32S3_EYE 핀 배선 |
 
+RHYX M21-45로 표기된 GC2145 모듈은 RGB565로 촬영한 뒤 보드에서 JPG로 변환합니다.
+따라서 기본 JPEG 출력 센서보다 사진 전송과 연속 촬영이 느릴 수 있습니다.
+
 **PSRAM이 활성화되어 있어야 합니다.** Core Debug Level은 None으로 둡니다.
 Partition Scheme은 선택한 Flash Size에 맞춥니다.
 
